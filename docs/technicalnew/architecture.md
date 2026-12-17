@@ -121,7 +121,7 @@ erDiagram
 - 同一 Task 的当前步骤可以有多个写成员并行，但必须按模块分工：每个写成员声明 `writeScope`，程序只核对范围重叠并告警，是否并行由主管判断。同项目多个未结束 write Task 由宿主为每个 Task 分配主工作区或 Worktree；只有主分支未移动且干净时 ff-only，主分支已前移时保留 `branch_kept`，需手工合流。
 - Review/Test 针对当前工作树的实际交付；程序在报告提交时记录交付状态（见 [G3](agents-and-tools.md#g3-task-流程交付核对与完成)），交付变化时才要求重新复核，模型不携带候选或版本。测试有环境需要时使用副本/独立 worktree。独立 Session 不等于 OS 沙箱，首版复用 Pi Local 工具。
 - 其他话题新开主管 Session；状态查询、暂停/取消、已有交互答复可随时操作。Task 复制/迁移不会继承本环境执行权或授权。
-- 没有未结束 Task 的浏览器 chief 可以用 `session(op=spawn)` 一次派生 1～2 个独立 chief Session。批次创建会话、首条 `kind:'user'` 输入和回执在单个事务中完成；当前 Session 不等待、不建立父子关系。MCP 固定 Session、无 UI Session 或有未结束 Task 的 Session 拒绝。
+- 没有未结束 Task 的浏览器 chief 可以用 `session(op=spawn)` 一次派生 1～2 个独立 chief Session。批次创建会话、首条 `kind:'user'` 输入、`parallel_watch` 定时任务和回执在单个事务中完成；当前 Session 立即返回、不等待、不建立父子关系。批次全部停稳后，宿主唤醒原主管并附事实与确认 interaction，原主管自行创建合并 Task 或使用受控 merge/cleanup；MCP 固定 Session、无 UI Session 或有未结束 Task 的 Session 拒绝。
 
 ## A6 主源与采用范围
 

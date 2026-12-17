@@ -28,6 +28,8 @@ import { epochOf } from '../runtime/epoch.ts';
 import { closeInterruptedChiefInput, queueInterruptedMemberNotice } from './host-recovery.ts';
 import { WorkbenchWorker } from './worker.ts';
 import { InteractionBridge } from '../runtime/interactions.ts';
+import { JobScheduler, PARALLEL_WATCH_KIND } from '../runtime/scheduled-jobs.ts';
+import { createParallelWatchHandler } from '../runtime/parallel-watch.ts';
 import { PiRuntimeFactory } from '../runtime/pi-runtime.ts';
 import { SessionRegistry } from '../runtime/registry.ts';
 import { InputRunner } from '../runtime/runner.ts';
@@ -246,6 +248,7 @@ export async function startWorkbench(options: StartOptions): Promise<{
   // The runner is built before the worker (the worker needs it); this indirection lets a committed
   // spawn wake the worker without a circular construction.
   let notifyWorker = (): void => undefined;
+  let notifyScheduler = (): void => undefined;
   const epoch = (sessionId: string): string =>
     epochOf({ serverEpoch: store.epoch, instanceGeneration: registry.generationOf(sessionId) });
   // The runner and its worker: inputs are stored by the write surface, then actually run here.
@@ -418,6 +421,7 @@ export async function startWorkbench(options: StartOptions): Promise<{
         hub.publish(chiefSessionId, { type: 'invalidate', entity: 'session', id: spawned.sessionId });
       }
       notifyWorker();
+      notifyScheduler();
     },
     onRunSettled: handleOutcome,
     onEvent: (sessionId, event, meta) => {
@@ -485,6 +489,13 @@ export async function startWorkbench(options: StartOptions): Promise<{
     onOutcome: handleOutcome,
   });
   notifyWorker = () => worker.notify();
+  const scheduler = new JobScheduler({
+    store,
+    handlers: { [PARALLEL_WATCH_KIND]: createParallelWatchHandler() },
+    notify: () => notifyWorker(),
+    log,
+  });
+  notifyScheduler = () => scheduler.wake();
   registerWriteMethods(router, {
     store,
     attachmentDir: server.agentDir,
@@ -570,11 +581,13 @@ export async function startWorkbench(options: StartOptions): Promise<{
   });
   return workbench.listen(options.port, options.host ?? '127.0.0.1').then(({ origin, port }) => {
     worker.start();
+    scheduler.start();
     return {
       origin,
       port,
       close: async () => {
         clearInterval(sweepTimer);
+        scheduler.stop();
         interactions.clear();
         await worker.stop();
         await workbench.close();

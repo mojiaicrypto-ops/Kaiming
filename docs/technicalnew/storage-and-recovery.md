@@ -42,6 +42,8 @@ v22→v23：既有 `in_place` 行改回 `legacy`（仍用主工作区），并�
 
 v23→v24：`tasks` 加 `landedCommit`（nullable）与 `landing` 工作区状态。进入 landing 前记录 branch tip；启动恢复先判断该 commit 是否已是 base branch 的祖先，是则补记 `merged` + `paused` 并保留 commit 供 `task(op=end)` 收口，否则回退 `branch_kept`。不自动把 Task 标 completed。`removed` 保留最后 `worktreeRoot`/`workspacePath` 作为审计，只有实际删除分支后才清 `branchName`。
 
+v25→v26：新增 `scheduled_jobs`（jobId、projectId、kind、intervalMs、oneShot、payload、status、nextRunAt、lastRunAt、lastError、revision、createdAt、updatedAt）与 `(status, nextRunAt)` 索引；旧库只建空表，不改既有行。`JobScheduler` 只按 active job 的最小 `nextRunAt` 设置一个动态 timer，无 active job 时零定时器；触发输入复用 `session_inputs` 的稳定 `requestKey` 幂等与 worker notify，handler 结果只做 noop/trigger/complete/fail 与 revision CAS。
+
 Worktree 回收后，新的项目 Plan/报告引用同时保存项目相对路径；读取顺序为原路径（活动 Worktree）→主工作区→保留分支 `git show`。旧绝对引用继续按原路径读取。
 
 interactions.state=pending/resolved/stale。pending 已保存、可展示；resolved 答复不可覆写，相同重试返回原回执，不同答复冲突；stale 不恢复原等待。没有“UI 已呈现”准入状态，保存后广播、断线从快照重现。请求/答复唯一见 M5。
@@ -73,7 +75,7 @@ DocumentRef={path,purpose,sha256} 是项目依据的内容摘要；PlanRef/Repor
 交付身份由程序观察：有 Git 时取提交/工作树，没有 Git 时取 Task 声明范围内交付文件的内容摘要；不引入候选对象，也不要求模型传递版本。Review/Test 报告提交时记录该状态，完成核对时比较。
 
 同一 Task 的当前步骤可以有多个写成员，按声明的 writeScope 分工；程序核对范围重叠并告警，是否并行由主管判断。同项目多个未结束 write Task 各自使用主工作区或 Worktree；第一个可 ff-only 合入，主分支前移后只保留 `branch_kept`，需手工合流。负责人覆盖运行写工作，停稳后释放；恢复前核实外部变化，不靠永久锁猜测已完成。复核/测试期间不再修改其交付文件，测试环境有需要时使用副本/独立 worktree。
-并行启动批（`session(op=spawn)`）同样是一条持久记录：一个事务创建各 chief Session、首条 `kind:'user'` 输入和批次 `request_receipts` 记录；首条输入正文记录发起确认的 interaction，并作为新 Session 首次 `task(op=create)` 的用户授权。同一请求重放同一批，事务失败不留下半批；通知只在提交后发送。
+并行启动批（`session(op=spawn)`）同样是一条持久记录：一个事务创建各 chief Session、首条 `kind:'user'` 输入、批次 `parallel_watch` 定时任务和 `request_receipts` 记录；首条输入正文记录发起确认的 interaction，并作为新 Session 首次 `task(op=create)` 的用户授权。`parallel_watch` 在子会话全部停稳后只唤醒原主管并给出事实与确认 interaction；原主管忙或仍有未结束 Task 时保持 active。同一请求重放同一批及同一 `watchJobId`，事务失败不留下半批或孤立 job；通知只在提交后发送。
 
 ## S2 用量记录的边界
 

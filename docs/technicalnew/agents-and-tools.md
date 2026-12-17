@@ -147,13 +147,13 @@ chief 的 op=initialize，输入 files[{path,content}]、reusedAuthorityRefs、r
 
 ### session
 
-chief 的 `op=spawn` 启动独立主管会话，参数 `targets:[{backlogId, goal, scopeSummary, title?}]`，1～2 项；不接受 `projectPath`、cwd、role/model、任意指令、`authorizationRef` 或 `isolatedWorkspace`。它只创建会话与首条输入，不创建 Task、不等待、不建立父子关系。
+chief 的 `op=spawn` 启动独立主管会话，参数 `targets:[{backlogId, goal, scopeSummary, title?}]`，1～2 项；不接受 `projectPath`、cwd、role/model、任意指令、`authorizationRef` 或 `isolatedWorkspace`。它创建会话、首条输入和一个 `parallel_watch` 一次性定时任务，不创建 Task、不等待、不建立父子关系。
 
 - **准入**：当前会话必须是本项目浏览器 chief、`channel` 为空、`currentTaskId` 为空、无未结束 Task；目标待办必须 open、有 spec refs、无格式问题、未被其他未结束 Task 认领、无未结束 design producer；目标数 ≥2 或项目已有未结束 write Task 时还要求项目有有效 Git 仓库、HEAD 和命名分支。预检失败不弹确认。
-- **确认**：工具自己调用 `ctx.ui.confirm`，展示每个 backlogId、goal、估算写面和“最多 2 条、可能 `branch_kept`、不自动合流”；取消、无答复或中止都不创建任何行。模型不另发 question 后拼 `authorizationRef`。确认后、事务前复检同一组事实。
-- **原子落盘**：一个 SQLite 事务创建各 chief session、首条 `kind:'user'` 输入和批次回执；首条输入正文由宿主固定模板生成，记录本次确认 interaction，作为各新会话第一次 `task(op=create)` 的用户授权。批次身份由 `sourceInputId` + 排序后的 backlogId 集合确定，goal/title/scopeSummary/instruction/确认 interaction 只是显示或来源，不改变身份；重试返回现有批次，事务失败全回滚，不产生半批。
-- **通知**：事务提交后宿主向当前 chief 的会话流发 `invalidate{entity:'session'}` 并唤醒 worker；通知失败不回滚已提交事实。当前会话立即返回标题/ID，不等待新会话。
-- **工作区与合并**：沿用 Task 默认分配；第一条可能 `in_place`，后续 Worktree；主分支前移时只 `branch_kept`，不自动 rebase/合并，手工合流另办。
+- **确认**：工具自己调用 `ctx.ui.confirm`，展示每个 backlogId、goal、估算写面和“最多 2 条、可能 `branch_kept`、不自动合流；批次停稳后宿主唤醒当前主管创建合并 Task”；取消、无答复或中止都不创建任何行。模型不另发 question 后拼 `authorizationRef`。确认后、事务前复检同一组事实。
+- **原子落盘**：一个 SQLite 事务创建各 chief session、首条 `kind:'user'` 输入、批次 `parallel_watch` job 与批次回执；首条输入正文由宿主固定模板生成，记录本次确认 interaction，作为各新会话第一次 `task(op=create)` 的用户授权。批次身份由 `sourceInputId` + 排序后的 backlogId 集合确定，goal/title/scopeSummary/instruction/确认 interaction 只是显示或来源，不改变身份；重试返回现有批次与同一 `watchJobId`，事务失败全回滚，不产生半批或孤立 job。
+- **通知与监控**：事务提交后宿主向当前 chief 的会话流发 `invalidate{entity:'session'}`、唤醒 worker 并重新安排调度器；通知失败不回滚已提交事实。当前会话立即返回标题/ID 与 `watchJobId`，不等待新会话。`parallel_watch` 由 `JobScheduler` 按 `nextRunAt` 动态调度：子会话仍有 queued/processing/interrupted 输入、pending interaction 或未终态 Task 时 `noop`；全部停稳后，若原主管空闲且无未结束 Task，用稳定 inputId/requestKey 投递一条 `system_notice`（含事实、确认 interaction 与 `authorizationRef:{interactionId}` 示例）后将 job 标为 `completed`；原主管忙或子会话未完成时继续等待。重启后 job 仍在，重复触发由稳定 inputId 去重；旧批次回执可无 `watchJobId`。
+- **工作区与合并**：沿用 Task 默认分配；第一条可能 `in_place`，后续 Worktree；主分支前移时只 `branch_kept`。监控器不自动 rebase/合并、不写 `.git`；原主管按通知事实使用 `task(op=merge)`/`task(op=cleanup)` 或创建一个标准合并 Task，由既有 Review/Test 流程收口。
 
 ### web_search、web_fetch 与 browser
 

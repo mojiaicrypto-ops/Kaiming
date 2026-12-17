@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Store, type SpawnChiefSessionsParams } from '../src/store/store.ts';
 import { createSessionSpawnTool, type SessionSpawnContext } from '../src/tools/session-tools.ts';
 import { createTaskTool, type TaskToolContext } from '../src/tools/task-tools.ts';
@@ -180,11 +180,17 @@ describe('session spawn', () => {
 
     expect(result.isError).toBe(false);
     expect(result.details['created']).toBe(true);
+    expect(result.details['watchJobId']).toBeTypeOf('string');
+    expect(w.store.getScheduledJob(String(result.details['watchJobId']))).toMatchObject({
+      kind: 'parallel_watch',
+      status: 'active',
+    });
     expect((result.details['sessions'] as unknown[]).length).toBe(2);
     expect(spawned.length).toBe(2);
     expect(w.store.listSessions().map((session) => session.id)).toEqual(
       expect.arrayContaining(['c-1', ...(result.details['sessions'] as Array<{ sessionId: string }>).map((entry) => entry.sessionId)]),
     );
+    expect(w.store.listSessions()).toHaveLength(3);
     for (const entry of result.details['sessions'] as Array<{ sessionId: string; inputId: string; title: string }>) {
       const session = w.store.getSession(entry.sessionId);
       expect(session?.roleId).toBe('chief');
@@ -214,6 +220,7 @@ describe('session spawn', () => {
     expect(confirms).toBe(1);
     expect(w.store.listSessions()).toHaveLength(1);
     expect(w.store.listInputs('c-1')).toHaveLength(0);
+    expect(w.store.listScheduledJobs()).toHaveLength(0);
     expect(w.store.getRequestReceipt('spawn:i-run')).toBeUndefined();
   });
 
@@ -229,9 +236,10 @@ describe('session spawn', () => {
     expect(second.isError).toBe(false);
     expect(second.details['created']).toBe(false);
     expect(second.details['replayed']).toBe(true);
+    expect(second.details['watchJobId']).toBe(first.details['watchJobId']);
     expect(confirms).toBe(1);
-    expect(w.store.listSessions()).toHaveLength(2);
     expect(w.store.listInputs('c-1')).toHaveLength(0);
+    expect(w.store.listSessions()).toHaveLength(2);
   });
 
   it('rejects more than two targets, a busy source, MCP and no UI before the dialog', async () => {
@@ -374,7 +382,35 @@ describe('session spawn', () => {
     ).toThrow('injected batch failure');
     expect(w.store.listSessions()).toHaveLength(1);
     expect(w.store.listInputs('c-1')).toHaveLength(0);
+    expect(w.store.listScheduledJobs()).toHaveLength(0);
     expect(w.store.getRequestReceipt('spawn:atomic')).toBeUndefined();
+  });
+
+  it('rolls back the scheduled watch when the batch receipt write fails after job creation', () => {
+    const w = world();
+    const original = w.store.createScheduledJob.bind(w.store);
+    const spy = vi.spyOn(w.store, 'createScheduledJob').mockImplementation((params) => {
+      original(params);
+      throw new Error('injected failure after watch job');
+    });
+    expect(() =>
+      w.store.spawnChiefSessions({
+        projectId: 'p-1',
+        sourceSessionId: 'c-1',
+        sourceInputId: 'i-run',
+        confirmationInteractionId: 'q-1',
+        requestKey: 'spawn:after-job',
+        targets: [
+          { backlogId: 'B-1', title: 'one', goal: 'one', scopeSummary: 'one', instruction: 'one' },
+          { backlogId: 'B-2', title: 'two', goal: 'two', scopeSummary: 'two', instruction: 'two' },
+        ],
+      }),
+    ).toThrow('injected failure after watch job');
+    spy.mockRestore();
+    expect(w.store.listSessions()).toHaveLength(1);
+    expect(w.store.listInputs('c-1')).toHaveLength(0);
+    expect(w.store.listScheduledJobs()).toHaveLength(0);
+    expect(w.store.getRequestReceipt('spawn:after-job')).toBeUndefined();
   });
 
   it('makes the first spawned input a valid task authorization', async () => {

@@ -274,7 +274,10 @@ export function createSessionSpawnTool(contextOf: SessionSpawnContextResolver): 
       })}`;
       const existing = context.store.getRequestReceipt(requestKey);
       if (existing?.method === 'session.spawn' && existing.status === 'committed' && existing.result !== undefined) {
-        const stored = existing.result as { sessions?: readonly SpawnedChiefSession[] };
+        const stored = existing.result as {
+          sessions?: readonly SpawnedChiefSession[];
+          watchJobId?: string;
+        };
         if (Array.isArray(stored.sessions)) {
           try {
             context.onSpawned?.(stored.sessions);
@@ -285,6 +288,7 @@ export function createSessionSpawnTool(contextOf: SessionSpawnContextResolver): 
             created: false,
             replayed: true,
             sessions: stored.sessions,
+            ...(typeof stored.watchJobId === 'string' ? { watchJobId: stored.watchJobId } : {}),
             noAutoMerge: true,
           });
         }
@@ -303,7 +307,8 @@ export function createSessionSpawnTool(contextOf: SessionSpawnContextResolver): 
         '',
         '当前会话不创建 Task，提交后立即返回，不等待这些新会话。',
         '每个新会话自己创建 Task；第一个写 Task 可能使用主工作区，后续写 Task 使用隔离 Worktree。',
-        '不自动合流：先完成的分支可能 ff-only 合入，后续分支以 branch_kept 保留，需要手工合流。',
+        '批次全部停稳后，宿主会唤醒当前主管会话；由主管检查实际分支状态并创建合并 Task 按标准流程收口。监控器不会自动改主分支。',
+        '不自动合流：先完成的分支可能 ff-only 合入，后续分支以 branch_kept 保留，需要后续合并 Task 收口。',
       ].join('\n');
       let answer: boolean | undefined;
       try {
@@ -352,7 +357,7 @@ export function createSessionSpawnTool(contextOf: SessionSpawnContextResolver): 
           // error or invite a retry that would create a second batch.
         }
         return ok(
-          `Spawned ${String(result.sessions.length)} independent chief session${result.sessions.length === 1 ? '' : 's'}. They are committed and will start independently; this session did not create a Task and did not wait.`,
+          `Spawned ${String(result.sessions.length)} independent chief session${result.sessions.length === 1 ? '' : 's'}. They are committed and will start independently; this session did not create a Task and did not wait. The host will wake this session when the batch settles.`,
           {
             created: result.created,
             sessions: result.sessions.map((session) => ({
@@ -361,6 +366,7 @@ export function createSessionSpawnTool(contextOf: SessionSpawnContextResolver): 
               title: session.title,
               backlogId: session.backlogId,
             })),
+            ...(result.watchJobId === undefined ? {} : { watchJobId: result.watchJobId }),
             noAutoMerge: true,
           },
         );

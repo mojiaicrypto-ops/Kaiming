@@ -20,6 +20,7 @@ import {
   type DirtyBaseline,
 } from '../runtime/deliverable.ts';
 import { knowledgeEntryPaths } from '../runtime/project-store.ts';
+import { PARALLEL_WATCH_INTERVAL_MS, PARALLEL_WATCH_KIND } from '../runtime/scheduled-jobs.ts';
 
 export type InputStatus =
   | 'queued'
@@ -507,6 +508,48 @@ export interface SpawnedChiefSession {
 export interface SpawnChiefSessionsResult {
   readonly created: boolean;
   readonly sessions: readonly SpawnedChiefSession[];
+  readonly watchJobId?: string;
+ }
+
+export type ScheduledJobStatus = 'active' | 'paused' | 'completed' | 'failed';
+
+export interface ScheduledJobRow {
+  readonly jobId: string;
+  readonly projectId: string;
+  readonly kind: string;
+  readonly intervalMs: number;
+  readonly oneShot: boolean;
+  readonly payload: unknown;
+  readonly status: ScheduledJobStatus;
+  readonly nextRunAt: string;
+  readonly lastRunAt: string | null;
+  readonly lastError: string | null;
+  readonly revision: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface CreateScheduledJobParams {
+  readonly jobId: string;
+  readonly projectId: string;
+  readonly kind: string;
+  readonly intervalMs: number;
+  readonly oneShot: boolean;
+  readonly payload?: unknown;
+  readonly nextRunAt: string;
+  readonly status?: ScheduledJobStatus;
+}
+
+export interface UpdateScheduledJobParams {
+  readonly jobId: string;
+  readonly expectedRevision: number;
+  readonly status?: ScheduledJobStatus;
+  readonly intervalMs?: number;
+  readonly oneShot?: boolean;
+  readonly payload?: unknown;
+  readonly nextRunAt?: string;
+  readonly lastRunAt?: string | null;
+  readonly lastError?: string | null;
 }
 
 export interface SpawnBatchIdentity {
@@ -550,7 +593,7 @@ export interface CreateSessionParams {
 
 const REQUIRED_PRAGMAS = { journal_mode: 'wal', synchronous: 2, foreign_keys: 1 } as const;
 
-export const SCHEMA_VERSION = 25;
+export const SCHEMA_VERSION = 26;
 
 /**
  * Tables added by the v4 → v5 migration: the formal results (reports) a Task's work is judged by.
@@ -796,6 +839,25 @@ CREATE TABLE IF NOT EXISTS compaction_settings (
   updatedAt TEXT NOT NULL
 );`;
 
+/** Durable host scheduled jobs (v26): restart-safe timers and plugin cursors. */
+const SCHEDULED_JOBS_DDL = `
+CREATE TABLE IF NOT EXISTS scheduled_jobs (
+  jobId TEXT PRIMARY KEY,
+  projectId TEXT NOT NULL REFERENCES projects(id),
+  kind TEXT NOT NULL,
+  intervalMs INTEGER NOT NULL,
+  oneShot INTEGER NOT NULL DEFAULT 1,
+  payload TEXT NOT NULL,
+  status TEXT NOT NULL,
+  nextRunAt TEXT NOT NULL,
+  lastRunAt TEXT,
+  lastError TEXT,
+  revision INTEGER NOT NULL DEFAULT 1,
+  createdAt TEXT NOT NULL,
+  updatedAt TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_due ON scheduled_jobs (status, nextRunAt);`;
+
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY,
@@ -910,7 +972,8 @@ CREATE TABLE IF NOT EXISTS model_overrides (
   updatedAt TEXT NOT NULL,
   PRIMARY KEY (scope, scopeId, roleId)
 );
-`;
+${SCHEDULED_JOBS_DDL}
+ `;
 
 /** Canonical JSON (sorted object keys) so the same value always digests the same way. */
 function canonical(value: unknown): string {
@@ -1222,13 +1285,20 @@ export class Store {
             requestKey: params.requestKey,
           });
         }
-        const stored = JSON.parse(receipt.result) as { sessions?: SpawnedChiefSession[] };
+        const stored = JSON.parse(receipt.result) as {
+          sessions?: SpawnedChiefSession[];
+          watchJobId?: string;
+        };
         if (!Array.isArray(stored.sessions)) {
           throw new StoreError('VERSION_CONFLICT', 'the spawn receipt has no sessions', {
             requestKey: params.requestKey,
           });
         }
-        return { created: false, sessions: stored.sessions };
+        return {
+          created: false,
+          sessions: stored.sessions,
+          ...(typeof stored.watchJobId === 'string' ? { watchJobId: stored.watchJobId } : {}),
+        };
       }
 
       const source = this.getSession(params.sourceSessionId);
@@ -1288,12 +1358,155 @@ export class Store {
         });
         return { sessionId, inputId, title: target.title, backlogId: target.backlogId };
       });
-      const result: SpawnChiefSessionsResult = { created: true, sessions };
+      const watchJobId = `job-watch-${digest.slice(0, 16)}`;
+      const nextRunAt = new Date(Date.parse(timestamp) + PARALLEL_WATCH_INTERVAL_MS).toISOString();
+      this.createScheduledJob({
+        jobId: watchJobId,
+        projectId: params.projectId,
+        kind: PARALLEL_WATCH_KIND,
+        intervalMs: PARALLEL_WATCH_INTERVAL_MS,
+        oneShot: true,
+        nextRunAt,
+        payload: {
+          sourceSessionId: params.sourceSessionId,
+          sourceInputId: params.sourceInputId,
+          confirmationInteractionId: params.confirmationInteractionId,
+          childSessionIds: sessions.map((session) => session.sessionId),
+          backlogIds: sessions.map((session) => session.backlogId),
+        },
+      });
+      const result: SpawnChiefSessionsResult = { created: true, sessions, watchJobId };
       this.stmt(`INSERT INTO request_receipts (requestKey, method, paramsDigest, status, result, createdAt, updatedAt)
        VALUES (?, 'session.spawn', ?, 'committed', ?, ?, ?)`,)
         .run(params.requestKey, digest, JSON.stringify(result), timestamp, timestamp);
       return result;
     });
+  }
+
+  /** Record one durable host job. Callers inside an outer transaction join it. */
+  createScheduledJob(params: CreateScheduledJobParams): ScheduledJobRow {
+    if (
+      params.jobId.trim() === '' ||
+      params.kind.trim() === '' ||
+      !Number.isInteger(params.intervalMs) ||
+      params.intervalMs <= 0 ||
+      params.nextRunAt.trim() === ''
+    ) {
+      throw new StoreError('INVALID_ARGUMENT', 'a scheduled job needs jobId, kind, positive intervalMs and nextRunAt', {
+        jobId: params.jobId,
+      });
+    }
+    if (this.getProject(params.projectId) === undefined) {
+      throw new StoreError('NOT_FOUND', 'project does not exist', { projectId: params.projectId });
+    }
+    const timestamp = this.clock();
+    this.stmt(`INSERT INTO scheduled_jobs
+       (jobId, projectId, kind, intervalMs, oneShot, payload, status, nextRunAt, revision, createdAt, updatedAt)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,)
+      .run(
+        params.jobId,
+        params.projectId,
+        params.kind,
+        params.intervalMs,
+        params.oneShot ? 1 : 0,
+        canonical(params.payload ?? null),
+        params.status ?? 'active',
+        params.nextRunAt,
+        timestamp,
+        timestamp,
+      );
+    return this.requireScheduledJob(params.jobId);
+  }
+
+  getScheduledJob(jobId: string): ScheduledJobRow | undefined {
+    const row = this.stmt('SELECT * FROM scheduled_jobs WHERE jobId = ?').get(jobId) as
+      | Record<string, unknown>
+      | undefined;
+    return row === undefined ? undefined : toScheduledJobRow(row);
+  }
+
+  listScheduledJobs(status?: ScheduledJobStatus): ScheduledJobRow[] {
+    const rows =
+      status === undefined
+        ? (this.stmt('SELECT * FROM scheduled_jobs ORDER BY createdAt, jobId').all() as unknown as Record<string, unknown>[])
+        : (this.stmt('SELECT * FROM scheduled_jobs WHERE status = ? ORDER BY createdAt, jobId')
+            .all(status) as unknown as Record<string, unknown>[]);
+    return rows.map(toScheduledJobRow);
+  }
+
+  listDueScheduledJobs(now: string): ScheduledJobRow[] {
+    return (
+      this.stmt(`SELECT * FROM scheduled_jobs
+        WHERE status = 'active' AND nextRunAt <= ?
+        ORDER BY nextRunAt, jobId`)
+        .all(now) as unknown as Record<string, unknown>[]
+    ).map(toScheduledJobRow);
+  }
+
+  nextScheduledRunAt(): string | null {
+    const row = this.stmt("SELECT MIN(nextRunAt) AS nextRunAt FROM scheduled_jobs WHERE status = 'active'")
+      .get() as { nextRunAt: string | null };
+    return row.nextRunAt ?? null;
+  }
+
+  updateScheduledJob(params: UpdateScheduledJobParams): ScheduledJobRow {
+    const current = this.requireScheduledJob(params.jobId);
+    if (current.revision !== params.expectedRevision) {
+      throw new StoreError('VERSION_CONFLICT', 'scheduled job revision does not match', {
+        jobId: params.jobId,
+        actual: current.revision,
+      });
+    }
+    const status = params.status ?? current.status;
+    const intervalMs = params.intervalMs ?? current.intervalMs;
+    const oneShot = params.oneShot ?? current.oneShot;
+    const payload = params.payload === undefined ? current.payload : params.payload;
+    const nextRunAt = params.nextRunAt ?? current.nextRunAt;
+    const lastRunAt = params.lastRunAt === undefined ? current.lastRunAt : params.lastRunAt;
+    const lastError = params.lastError === undefined ? current.lastError : params.lastError;
+    if (!Number.isInteger(intervalMs) || intervalMs <= 0 || nextRunAt.trim() === '') {
+      throw new StoreError('INVALID_ARGUMENT', 'scheduled job intervalMs and nextRunAt must remain valid', {
+        jobId: params.jobId,
+      });
+    }
+    const timestamp = this.clock();
+    const outcome = this.stmt(`UPDATE scheduled_jobs SET
+        status = ?, intervalMs = ?, oneShot = ?, payload = ?, nextRunAt = ?, lastRunAt = ?, lastError = ?,
+        revision = revision + 1, updatedAt = ?
+      WHERE jobId = ? AND revision = ?`)
+      .run(
+        status,
+        intervalMs,
+        oneShot ? 1 : 0,
+        canonical(payload),
+        nextRunAt,
+        lastRunAt,
+        lastError,
+        timestamp,
+        params.jobId,
+        params.expectedRevision,
+      );
+    if (outcome.changes !== 1) {
+      throw new StoreError('VERSION_CONFLICT', 'scheduled job revision does not match', {
+        jobId: params.jobId,
+      });
+    }
+    return this.requireScheduledJob(params.jobId);
+  }
+
+  listTasksByChiefSession(chiefSessionId: string): TaskRow[] {
+    return (
+      this.stmt('SELECT * FROM tasks WHERE chiefSessionId = ? ORDER BY createdAt, id')
+        .all(chiefSessionId) as unknown as Array<Record<string, unknown>>
+    ).map(toTaskRow);
+  }
+
+  private requireScheduledJob(jobId: string): ScheduledJobRow {
+    const job = this.getScheduledJob(jobId);
+    if (job === undefined) {
+      throw new StoreError('NOT_FOUND', 'scheduled job does not exist', { jobId });
+    }
+    return job;
   }
 
   /**
@@ -4214,6 +4427,14 @@ export class Store {
     });
   }
 
+  /** v25 → v26: durable scheduled jobs (parallel-watch and future host plugins). */
+  private migrateV25ToV26(): void {
+    this.transaction(() => {
+      this.db.exec(SCHEDULED_JOBS_DDL);
+      this.db.exec('PRAGMA user_version = 26;');
+    });
+  }
+
   private migrateV14ToV15(): void {
     this.transaction(() => {
       this.addColumn('sessions', 'channel', 'TEXT');
@@ -4361,6 +4582,7 @@ export class Store {
         [22, () => this.migrateV22ToV23()],
         [23, () => this.migrateV23ToV24()],
         [24, () => this.migrateV24ToV25()],
+        [25, () => this.migrateV25ToV26()],
       ];
       for (const [from, step] of steps) {
         if (this.pragmas().userVersion === from) {
@@ -4527,6 +4749,25 @@ function usageFigures(row: Record<string, unknown>): UsageFigures {
     cacheWriteTokens: number(row['cacheWriteTokens']),
     reasoningTokens: number(row['reasoningTokens']),
     costTotal: number(row['costTotal']),
+  };
+}
+
+function toScheduledJobRow(row: Record<string, unknown>): ScheduledJobRow {
+  const parsed = JSON.parse(String(row['payload'])) as unknown;
+  return {
+    jobId: String(row['jobId']),
+    projectId: String(row['projectId']),
+    kind: String(row['kind']),
+    intervalMs: Number(row['intervalMs']),
+    oneShot: Number(row['oneShot']) !== 0,
+    payload: parsed,
+    status: String(row['status']) as ScheduledJobStatus,
+    nextRunAt: String(row['nextRunAt']),
+    lastRunAt: row['lastRunAt'] === null ? null : String(row['lastRunAt']),
+    lastError: row['lastError'] === null ? null : String(row['lastError']),
+    revision: Number(row['revision']),
+    createdAt: String(row['createdAt']),
+    updatedAt: String(row['updatedAt']),
   };
 }
 
